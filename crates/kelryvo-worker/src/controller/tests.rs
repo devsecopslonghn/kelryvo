@@ -204,5 +204,17 @@ async fn controller_waits_installs_refreshes_and_never_replays_uncertain_setup()
     assert_eq!(p.refreshes, 3);
     let (started, failed): (i64, i64) = sqlx::query_as("SELECT count(*) FILTER(WHERE action='INSTANCE_RUNTIME_SETUP_STARTED'), count(*) FILTER(WHERE action='INSTANCE_RUNTIME_SETUP_FAILED') FROM sf_database_connection_audit WHERE connection_id=$1").bind(connection).fetch_one(&pool).await.unwrap();
     assert_eq!((started, failed), (4, 2));
+
+    // Expiration must block preparation, refresh and publication even when a
+    // retained installation exists. No policy extension or DDL retry is allowed.
+    let before = (p.prepares, p.refreshes, p.publications);
+    p.policy.expires_at = "2020-01-01T00:00:00.000Z".into();
+    for _ in 0..2 {
+        assert_eq!(
+            tick(&pool, &mut m, &mut p).await.unwrap(),
+            "OPERATOR_POLICY_EXPIRED"
+        );
+    }
+    assert_eq!((p.prepares, p.refreshes, p.publications), before);
     pool.close().await;
 }

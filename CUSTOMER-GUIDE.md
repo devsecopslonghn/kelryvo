@@ -111,6 +111,12 @@ Each prepare, refresh and publish step runs in a fresh instance of the same
 native installer executable so its OCI state is isolated from the controller
 and other steps. Shutdown waits for the active installer to terminate. An
 unfinished setup remains held for review; restarting does not replay its DDL.
+The installation controller stays alive without doing Oracle work if startup
+configuration is rejected, policy expires, or state/child disposal is uncertain.
+It logs the blocked status; a running sidecar does not certify Oracle readiness.
+Correct and review private inputs, then explicitly restart the controller to
+reload them. It never renews a policy or retries uncertain provisioning by itself.
+This lifecycle keeps an otherwise metadata-ready API available to the operator.
 
 Native discovery stays unaccepted until an operator separately reviews native
 qualification evidence. Installation readiness does not create that review.
