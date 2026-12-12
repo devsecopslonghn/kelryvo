@@ -118,6 +118,18 @@ Correct and review private inputs, then explicitly restart the controller to
 reload them. It never renews a policy or retries uncertain provisioning by itself.
 This lifecycle keeps an otherwise metadata-ready API available to the operator.
 
+Helm invokes application entrypoints rather than shipping application code in
+ConfigMaps. `kelryvo-operator postgresql-init SECRET_DIRECTORY INIT_DIRECTORY`
+runs as UID 999 before PostgreSQL starts, validates both 64-character lowercase
+hex passwords, and stages a private mode-0400 `10-app-role.sql` in a dedicated
+memory volume. Only the PostgreSQL init container and database mount that volume.
+PostgreSQL executes the SQL only when initializing fresh PGDATA; existing data
+and roles are unchanged. Oracle state/witness initialization uses the existing
+`kelryvo-worker installation-init-state` command. A chart upgrade that selects
+these entrypoints requires a matching verified native image and prepared native
+controller inputs/PVCs; the published legacy Node image cannot run this chart.
+
+
 Native discovery stays unaccepted until an operator separately reviews native
 qualification evidence. Installation readiness does not create that review.
 For an existing prepared native installation, root-only

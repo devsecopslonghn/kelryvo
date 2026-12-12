@@ -1,103 +1,194 @@
 From 0d11a258302f2011d8952dae530172a8f08525dd Mon Sep 17 00:00:00 2001
-Subject: [PATCH] Add explicit native managed Oracle wiring
+Subject: [PATCH] Keep application lifecycle and bootstrap in the native image
 
 Base-commit: 0d11a258302f2011d8952dae530172a8f08525dd
-This candidate changes no installed release or cluster. Native mode requires
-a separately reviewed Rust image, native policy/template and prerequisite PVCs.
-Validate this candidate with the application Rust chart-check --native command;
-its retained and native policy cases do not require the companion Python driver.
+Candidate for kelryvo-helm-chart PR #14. Requires a matching verified native
+image with postgresql-init and reviewed native Oracle inputs/PVCs. The retained
+legacy image digests are release blockers, not a deployable native nomination.
+No installed release or cluster is changed by this candidate.
 
+diff --git a/README.md b/README.md
+index a27155a..bf3dc70 100644
+--- a/README.md
++++ b/README.md
+@@ -14,15 +14,16 @@ python3 lab/check-fault-proxy.py
+ 
+ These checks do not deploy or connect to Oracle. Generated output belongs in ignored `.cache/`.
+ 
+-`oracleRuntime.enabled` opts into the protected Oracle 26ai TCPS controller.
+-It requires a verified image, AMD64 node selector, execution/discovery, explicit
+-Oracle egress, a bootstrap installation Secret and a private policy/vault Secret.
+-The API receives only the public key. Retain the operator/witness PVC and back up
+-metadata, application secrets and the private vault key before upgrades.
+-Setup cannot drop accounts or dispatch migrations. Interrupted setup stops for
+-private journal inspection; never delete state, HOLD records or streams to retry.
+-See the matching source release's [CUSTOMER-GUIDE.md](https://github.com/devsecopslonghn/kelryvo/blob/master/CUSTOMER-GUIDE.md)
+-for installation inputs, credential rotation, supported SQL and qualification limits.
++Application initialization and controller lifecycle live in the application image.
++Helm invokes `kelryvo-operator postgresql-init` to validate PostgreSQL secrets and
++stage private bootstrap SQL in a memory volume; the database runs it only on a
++fresh PGDATA. Helm invokes `kelryvo-worker installation-init-state` and
++`installation-watch` for Oracle. No application scripts are shipped in ConfigMaps.
+ 
+-The customer Argo definition selects `values.customer-oracle26.yaml`. Prepare its
+-private Secrets and quiesced backup before changing the live Argo value files.
++This chart candidate requires the native entrypoints from application PR #153 and
++a verified replacement image digest **before merge or deployment**. Existing
++legacy image digests in the overlays are retained as release blockers, not native
++release nominations. Prepare native controller/template Secrets and explicit
++state/runtime PVCs; legacy state is never implicitly converted. Retain existing
++PostgreSQL storage and private backups. The customer overlay is not deployable
++with the currently published legacy image.
+diff --git a/scripts/check-chart.py b/scripts/check-chart.py
+index 72b4e90..d4cba2a 100644
+--- a/scripts/check-chart.py
++++ b/scripts/check-chart.py
+@@ -57,7 +57,7 @@ pg = named(resources, 'StatefulSet', 'kelryvo-postgresql')
+ assert pg['spec']['persistentVolumeClaimRetentionPolicy'] == {'whenDeleted': 'Retain', 'whenScaled': 'Retain'}
+ assert pg['spec']['updateStrategy']['type'] == 'OnDelete'
+ assert pg['metadata']['annotations']['argocd.argoproj.io/sync-wave'] == pvc['metadata']['annotations']['argocd.argoproj.io/sync-wave']
+-assert all(v['name'] == 'secrets' for v in pg['spec']['template']['spec']['initContainers'][0]['volumeMounts'])
++assert {v['name'] for v in pg['spec']['template']['spec']['initContainers'][0]['volumeMounts']} == {'secrets', 'init'}
+ assert pg['spec']['template']['spec']['volumes'][0]['persistentVolumeClaim']['claimName'] == pvc['metadata']['name']
+ bound_pvc_resources = render('--set', 'postgresql.volumeName=pvc-01234567-89ab-cdef-0123-456789abcdef')
+ bound_pvc = named(bound_pvc_resources, 'PersistentVolumeClaim', 'kelryvo-postgresql-data')
+@@ -224,7 +224,10 @@ print('PASS: development image is one AMD64 runtime, Oracle disabled, retained P
+ managed_args=['--set','execution.enabled=true','--set','discovery.enabled=true',
+               '--set','execution.secretName=kelryvo-managed-bootstrap',
+               '--set','networkPolicy.oracleCIDRs[0]=192.0.2.16/32',
+-              '--set','oracleRuntime.enabled=true','--set','oracleRuntime.secretName=kelryvo-oracle-private']
++              '--set','oracleRuntime.enabled=true','--set','oracleRuntime.secretName=kelryvo-oracle-private',
++              '--set','oracleRuntime.native=true',
++              '--set','oracleRuntime.nativeStateClaimName=kelryvo-oracle-native-state',
++              '--set','oracleRuntime.nativeRuntimeClaimName=kelryvo-oracle-native-runtime']
+ render(*managed_args,success=False)
+ managed=render(*managed_args,'--set','app.nodeSelector.kubernetes\\.io/arch=amd64')
+ mp=named(managed,'Deployment','kelryvo-app')['spec']['template']['spec']
+@@ -239,10 +242,10 @@ assert 'oracle-private' not in app_mounts and 'oracle-metadata' not in app_mount
+ assert app_mounts['oracle-state']['subPath']=='witness'
+ private=next(v for v in mp['volumes'] if v['name']=='oracle-private')['secret']
+ assert private['defaultMode']==0o400
+-assert {i['key'] for i in private['items']}=={'policy.json','oracle-vault-private.pem'}
++assert {i['key'] for i in private['items']}=={'policy.json','oracle-vault-private.pem','controller.json','installation-template.json'}
+ projection=next(v for v in mp['volumes'] if v['name']=='secrets')['projected']
+ assert projection['sources'][1]['secret']['items']==[{'key':'oracle-vault-public.pem','path':'oracle-vault-public.pem'}]
+-assert named(managed,'PersistentVolumeClaim','kelryvo-oracle-state')['metadata']['annotations']['helm.sh/resource-policy']=='keep'
++assert not any(r and r['kind']=='PersistentVolumeClaim' and r['metadata']['name']=='kelryvo-oracle-state' for r in managed)
+ assert len(mp['initContainers'])==1
+ print('PASS: managed Oracle policy/key isolation, AMD64 gate, scoped operator and persistent witness')
+ 
+@@ -254,4 +257,16 @@ assert named(customer,'PersistentVolumeClaim','kelryvo-postgresql-data')==pvc
+ assert application['spec']['source']['helm']['valueFiles']==['values.customer-oracle26.yaml']
+ print('PASS: customer overlay enables the protected runtime while preserving the existing PostgreSQL claim')
+ 
+-assert named(managed,'PersistentVolumeClaim','kelryvo-oracle-state')['metadata']['annotations']['argocd.argoproj.io/sync-wave']==named(managed,'Deployment','kelryvo-app')['metadata']['annotations']['argocd.argoproj.io/sync-wave']
++assert mp['initContainers'][0]['command'] == ['/opt/kelryvo/bin/kelryvo-worker', 'installation-init-state']
++assert operator['command'] == ['/opt/kelryvo/bin/kelryvo-worker', 'installation-watch']
++pg_init = pg['spec']['template']['spec']['initContainers'][0]
++assert pg_init['command'] == ['/opt/kelryvo/bin/kelryvo-operator', 'postgresql-init']
++assert next(v for v in pg['spec']['template']['spec']['volumes'] if v['name']=='init')['emptyDir']['medium']=='Memory'
++for rendered in (resources, managed, customer):
++    assert not any(r and r['kind']=='ConfigMap' for r in rendered)
++# Entrypoints belong to the image. Helm must not ship executable application code.
++for template in Path('templates').glob('*.yaml'):
++    text = template.read_text()
++    for forbidden in ('node,', 'bash', 'CREATE ROLE', 'import fs', 'supervisor.mjs'):
++        assert forbidden not in text, (template, forbidden)
++print('PASS: chart contains deployment wiring only; no application code or supervisor ConfigMaps')
 diff --git a/templates/app.yaml b/templates/app.yaml
+index a7a0fb3..19ffa9b 100644
 --- a/templates/app.yaml
 +++ b/templates/app.yaml
-@@ -4,6 +4,12 @@
+@@ -2,9 +2,18 @@
+ {{- fail "Legacy worker.replicas must remain 0; execution runs inside kelryvo-app" }}
+ {{- end }}
  {{- if .Values.oracleRuntime.enabled }}
++{{- if not .Values.oracleRuntime.native }}
++{{- fail "Managed Oracle requires the application-owned native entrypoints; legacy Node controllers are no longer chart-managed" }}
++{{- end }}
  {{- if or (not .Values.execution.enabled) (not .Values.discovery.enabled) (empty .Values.oracleRuntime.secretName) }}
  {{- fail "Managed Oracle requires execution, discovery and an existing oracleRuntime.secretName" }}
-+{{- end }}
+ {{- end }}
 +{{- if and .Values.oracleRuntime.native (empty .Values.oracleRuntime.nativeStateClaimName) }}
 +{{- fail "Native Oracle requires an explicit existing oracleRuntime.nativeStateClaimName; retained controller state is not implicitly upgraded" }}
 +{{- end }}
 +{{- if and .Values.oracleRuntime.native (empty .Values.oracleRuntime.nativeRuntimeClaimName) }}
 +{{- fail "Native Oracle requires an existing oracleRuntime.nativeRuntimeClaimName with reviewed OCI client and private wallet" }}
- {{- end }}
++{{- end }}
  {{- if ne (index .Values.app.nodeSelector "kubernetes.io/arch" | default "") "amd64" }}
  {{- fail "Managed Oracle execution requires app.nodeSelector kubernetes.io/arch=amd64" }}
-@@ -73,6 +79,10 @@
+ {{- end }}
+@@ -73,22 +82,15 @@ spec:
        initContainers:
          - name: oracle-state
            image: {{ include "kelryvo.image" .Values.image | quote }}
-+          {{- if .Values.oracleRuntime.native }}
+-          command: [node, --input-type=module, -e]
+-          args:
+-            - >-
+-              import fs from 'node:fs';
+-              import {initializeOracleWitness} from '/opt/kelryvo/scripts/oracle-runtime-controller.mjs';
+-              const p='/var/lib/kelryvo/operator/state';
+-              fs.mkdirSync(p,{recursive:true,mode:0o700});
+-              const s=fs.lstatSync(p);
+-              if(!s.isDirectory()||s.isSymbolicLink()||s.uid!==0||(s.mode&0o077))throw Error('Invalid operator state');
+-              await initializeOracleWitness('/var/lib/kelryvo/operator/witness');
 +          command: [/opt/kelryvo/bin/kelryvo-worker, installation-init-state]
 +          args: [/var/lib/kelryvo/operator, /opt/kelryvo/oracle]
-+          {{- else }}
-           command: [node, --input-type=module, -e]
-           args:
-             - >-
-@@ -83,12 +93,16 @@
-               const s=fs.lstatSync(p);
-               if(!s.isDirectory()||s.isSymbolicLink()||s.uid!==0||(s.mode&0o077))throw Error('Invalid operator state');
-               await initializeOracleWitness('/var/lib/kelryvo/operator/witness');
-+          {{- end }}
            securityContext:
              allowPrivilegeEscalation: false
              readOnlyRootFilesystem: true
              capabilities: {drop: [ALL], add: [CHOWN]}
            volumeMounts:
              - {name: oracle-state, mountPath: /var/lib/kelryvo/operator}
-+            {{- if .Values.oracleRuntime.native }}
 +            - {name: oracle-native-runtime, mountPath: /opt/kelryvo/oracle, readOnly: true}
-+            {{- end }}
        {{- end }}
        containers:
          - name: app
-@@ -139,11 +153,18 @@
+@@ -139,25 +141,14 @@ spec:
              - {name: tmp, mountPath: /tmp}
              {{- if .Values.oracleRuntime.enabled }}
              - {name: oracle-state, subPath: witness, mountPath: /run/kelryvo/witness}
-+            {{- if .Values.oracleRuntime.native }}
 +            - {name: oracle-native-runtime, mountPath: /opt/kelryvo/oracle, readOnly: true}
-+            {{- end }}
              {{- end }}
          {{- if .Values.oracleRuntime.enabled }}
          - name: oracle-operator
            image: {{ include "kelryvo.image" .Values.image | quote }}
            imagePullPolicy: IfNotPresent
-+          {{- if .Values.oracleRuntime.native }}
+-          command: [node, scripts/oracle-runtime-controller.mjs, watch]
+-          args:
+-            - --state-directory
+-            - /var/lib/kelryvo/operator/state
+-            - --database-url-file
+-            - /run/kelryvo/operator/metadata/..data/database-url
+-            - --vault-key-file
+-            - /run/kelryvo/operator/input/..data/oracle-vault-private.pem
+-            - --policy
+-            - /run/kelryvo/operator/input/..data/policy.json
+-            - --image-digest
+-            - {{ .Values.image.digest | quote }}
+-            - --witness-directory
+-            - /run/kelryvo/witness
 +          command: [/opt/kelryvo/bin/kelryvo-worker, installation-watch]
 +          args: [/run/kelryvo/operator/input/..data/controller.json]
-+          {{- else }}
-           command: [node, scripts/oracle-runtime-controller.mjs, watch]
-           args:
-             - --state-directory
-@@ -158,6 +179,7 @@
-             - {{ .Values.image.digest | quote }}
-             - --witness-directory
-             - /run/kelryvo/witness
-+          {{- end }}
            securityContext:
              runAsUser: 0
              runAsGroup: 0
-@@ -172,6 +194,9 @@
+@@ -172,6 +163,7 @@ spec:
              - {name: oracle-private, mountPath: /run/kelryvo/operator/input, readOnly: true}
              - {name: oracle-metadata, mountPath: /run/kelryvo/operator/metadata, readOnly: true}
              - {name: oracle-state, mountPath: /var/lib/kelryvo/operator}
-+            {{- if .Values.oracleRuntime.native }}
 +            - {name: oracle-native-runtime, mountPath: /opt/kelryvo/oracle, readOnly: true}
-+            {{- end }}
              - {name: oracle-state, subPath: witness, mountPath: /run/kelryvo/witness}
          {{- end }}
        volumes:
-@@ -215,14 +240,31 @@
+@@ -215,14 +207,23 @@ spec:
              items:
                - {key: policy.json, path: policy.json}
                - {key: oracle-vault-private.pem, path: oracle-vault-private.pem}
-+              {{- if .Values.oracleRuntime.native }}
 +              - {key: controller.json, path: controller.json}
 +              - {key: installation-template.json, path: installation-template.json}
 +              {{- if .Values.oracleRuntime.nativeDiscoveryReview }}
 +              - {key: discovery-review.json, path: discovery-review.json}
-+              {{- end }}
 +              {{- end }}
          - name: oracle-metadata
            secret:
@@ -105,25 +196,136 @@ diff --git a/templates/app.yaml b/templates/app.yaml
              defaultMode: 0400
              items:
                - {key: database-url, path: database-url}
-+        {{- if .Values.oracleRuntime.native }}
 +        - name: oracle-native-runtime
 +          persistentVolumeClaim:
 +            claimName: {{ .Values.oracleRuntime.nativeRuntimeClaimName | quote }}
 +            readOnly: true
-+        {{- end }}
          - name: oracle-state
-+          {{- if .Values.oracleRuntime.native }}
+-          persistentVolumeClaim: {claimName: kelryvo-oracle-state}
 +          persistentVolumeClaim: {claimName: {{ .Values.oracleRuntime.nativeStateClaimName | quote }}}
-+          {{- else }}
-           persistentVolumeClaim: {claimName: kelryvo-oracle-state}
-+          {{- end }}
          {{- end }}
          - name: tmp
            emptyDir: {medium: Memory, sizeLimit: 128Mi}
+diff --git a/templates/oracle-state.yaml b/templates/oracle-state.yaml
+deleted file mode 100644
+index 92c75d9..0000000
+--- a/templates/oracle-state.yaml
++++ /dev/null
+@@ -1,17 +0,0 @@
+-{{- if .Values.oracleRuntime.enabled }}
+-apiVersion: v1
+-kind: PersistentVolumeClaim
+-metadata:
+-  name: kelryvo-oracle-state
+-  annotations:
+-    helm.sh/resource-policy: keep
+-    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+-    # WaitForFirstConsumer storage must share the application wave.
+-    argocd.argoproj.io/sync-wave: '1'
+-spec:
+-  accessModes: [ReadWriteOnce]
+-  storageClassName: {{ .Values.oracleRuntime.storageClass | quote }}
+-  resources:
+-    requests:
+-      storage: {{ .Values.oracleRuntime.storage | quote }}
+-{{- end }}
+diff --git a/templates/postgresql.yaml b/templates/postgresql.yaml
+index b64d1ee..1e4448f 100644
+--- a/templates/postgresql.yaml
++++ b/templates/postgresql.yaml
+@@ -20,27 +20,6 @@ spec:
+     requests: {storage: {{ .Values.postgresql.storage }}}
+ ---
+ apiVersion: v1
+-kind: ConfigMap
+-metadata:
+-  name: kelryvo-postgresql-init
+-  annotations:
+-    argocd.argoproj.io/sync-wave: '-2'
+-data:
+-  10-app-role.sh: |
+-    #!/bin/bash
+-    set -euo pipefail
+-    app_password=$(cat /run/kelryvo/postgresql/app-password)
+-    [[ "$app_password" =~ ^[a-f0-9]{64}$ ]] || exit 1
+-    psql --set ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" <<SQL
+-    CREATE ROLE kelryvo LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '$app_password';
+-    ALTER DATABASE kelryvo OWNER TO kelryvo;
+-    ALTER SCHEMA public OWNER TO kelryvo;
+-    REVOKE ALL ON DATABASE kelryvo FROM PUBLIC;
+-    REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+-    SQL
+-    unset app_password
+----
+-apiVersion: v1
+ kind: Service
+ metadata:
+   name: kelryvo-postgresql
+@@ -79,17 +58,10 @@ spec:
+         fsGroup: 999
+         seccompProfile: {type: RuntimeDefault}
+       initContainers:
+-        - name: validate-secrets
+-          image: {{ .Values.postgresql.image | quote }}
+-          command:
+-            - bash
+-            - -ec
+-            - |
+-              for file in admin-password app-password; do
+-                value=$(cat "/run/kelryvo/postgresql/$file")
+-                [[ "$value" =~ ^[a-f0-9]{64}$ ]] || { echo 'PostgreSQL Secret format unavailable' >&2; exit 1; }
+-              done
+-              unset value
++        - name: prepare-postgresql
++          image: {{ include "kelryvo.image" .Values.image | quote }}
++          command: [/opt/kelryvo/bin/kelryvo-operator, postgresql-init]
++          args: [/run/kelryvo/postgresql/..data, /run/kelryvo/postgresql-init]
+           securityContext:
+             allowPrivilegeEscalation: false
+             readOnlyRootFilesystem: true
+@@ -99,6 +71,7 @@ spec:
+             limits: {cpu: 100m, memory: 64Mi}
+           volumeMounts:
+             - {name: secrets, mountPath: /run/kelryvo/postgresql, readOnly: true}
++            - {name: init, mountPath: /run/kelryvo/postgresql-init}
+       containers:
+         - name: postgresql
+           image: {{ .Values.postgresql.image | quote }}
+@@ -138,7 +111,7 @@ spec:
+         - name: secrets
+           secret: {secretName: {{ .Values.postgresql.secretName }}, defaultMode: 0440}
+         - name: init
+-          configMap: {name: kelryvo-postgresql-init, defaultMode: 0555}
++          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+         - {name: tmp, emptyDir: {medium: Memory, sizeLimit: 64Mi}}
+         - {name: run, emptyDir: {medium: Memory, sizeLimit: 16Mi}}
+ {{- end }}
+diff --git a/values.customer-oracle26.yaml b/values.customer-oracle26.yaml
+index 779bc54..90ef3a3 100644
+--- a/values.customer-oracle26.yaml
++++ b/values.customer-oracle26.yaml
+@@ -1,4 +1,5 @@
+-# Verified source b14d9cf0c75ec67b8eb78aff5c7e921dd31ecefa.
++# RELEASE BLOCKER: replace image digest with a verified build containing PR #153.
++# Legacy verified source b14d9cf0c75ec67b8eb78aff5c7e921dd31ecefa.
+ # Oracle identity, credentials, protected owners and expiry remain in an operator Secret.
+ image:
+   repository: docker.io/longhn0710t/kelryvo-pilot
+@@ -13,6 +14,9 @@ discovery:
+   enabled: true
+ oracleRuntime:
+   enabled: true
++  native: true
++  nativeStateClaimName: kelryvo-oracle-native-state
++  nativeRuntimeClaimName: kelryvo-oracle-native-runtime
+   secretName: kelryvo-oracle-managed-20261109
+ networkPolicy:
+   oracleCIDRs: [192.29.50.196/32]
 diff --git a/values.yaml b/values.yaml
+index a02dc54..a3ad347 100644
 --- a/values.yaml
 +++ b/values.yaml
-@@ -17,6 +17,14 @@
+@@ -17,10 +17,16 @@ discovery:
    enabled: false
  oracleRuntime:
    enabled: false
@@ -137,4 +339,8 @@ diff --git a/values.yaml b/values.yaml
 +  nativeRuntimeClaimName: ''
    # Operator-managed Secret with policy.json, oracle-vault-private.pem and oracle-vault-public.pem.
    secretName: ''
-   storageClass: longhorn-workers
+-  storageClass: longhorn-workers
+-  storage: 1Gi
+ identity:
+   enabled: false
+   # Existing operator-managed Secret; defaults to app.secretName. Never place payloads in values.

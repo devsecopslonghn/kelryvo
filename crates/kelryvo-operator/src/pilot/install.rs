@@ -1,4 +1,5 @@
 use super::*;
+use crate::postgresql::sql;
 use openssl::{
     asn1::Asn1Time,
     bn::{BigNum, MsbOption},
@@ -100,11 +101,6 @@ fn read(path: &Path, limit: u64, mode: u32, gid: u32) -> Result<Zeroizing<Vec<u8
         return Err(fail());
     }
     Ok(bytes)
-}
-fn sql(password: &str) -> Zeroizing<String> {
-    Zeroizing::new(format!(
-        "CREATE ROLE kelryvo LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD '{password}';\nALTER DATABASE kelryvo OWNER TO kelryvo;\nALTER SCHEMA public OWNER TO kelryvo;\nREVOKE ALL ON DATABASE kelryvo FROM PUBLIC;\nREVOKE CREATE ON SCHEMA public FROM PUBLIC;\n"
-    ))
 }
 const LEGACY_INIT: &str = r##"#!/bin/bash
 set -euo pipefail
