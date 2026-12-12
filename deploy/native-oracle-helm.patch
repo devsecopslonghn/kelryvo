@@ -40,7 +40,7 @@ index a27155a..bf3dc70 100644
 +PostgreSQL storage and private backups. The customer overlay is not deployable
 +with the currently published legacy image.
 diff --git a/scripts/check-chart.py b/scripts/check-chart.py
-index 72b4e90..d4cba2a 100644
+index 72b4e90..a55b8ce 100644
 --- a/scripts/check-chart.py
 +++ b/scripts/check-chart.py
 @@ -57,7 +57,7 @@ pg = named(resources, 'StatefulSet', 'kelryvo-postgresql')
@@ -77,7 +77,7 @@ index 72b4e90..d4cba2a 100644
  assert len(mp['initContainers'])==1
  print('PASS: managed Oracle policy/key isolation, AMD64 gate, scoped operator and persistent witness')
  
-@@ -254,4 +257,16 @@ assert named(customer,'PersistentVolumeClaim','kelryvo-postgresql-data')==pvc
+@@ -254,4 +257,20 @@ assert named(customer,'PersistentVolumeClaim','kelryvo-postgresql-data')==pvc
  assert application['spec']['source']['helm']['valueFiles']==['values.customer-oracle26.yaml']
  print('PASS: customer overlay enables the protected runtime while preserving the existing PostgreSQL claim')
  
@@ -95,6 +95,10 @@ index 72b4e90..d4cba2a 100644
 +    for forbidden in ('node,', 'bash', 'CREATE ROLE', 'import fs', 'supervisor.mjs'):
 +        assert forbidden not in text, (template, forbidden)
 +print('PASS: chart contains deployment wiring only; no application code or supervisor ConfigMaps')
++
++private_pull = render('--set', 'imagePullSecret=kelryvo-registry')
++assert named(private_pull, 'StatefulSet', 'kelryvo-postgresql')['spec']['template']['spec']['imagePullSecrets'] == [{'name':'kelryvo-registry'}]
++print('PASS: PostgreSQL initializer can pull the matching private application image')
 diff --git a/templates/app.yaml b/templates/app.yaml
 index a7a0fb3..19ffa9b 100644
 --- a/templates/app.yaml
@@ -230,7 +234,7 @@ index 92c75d9..0000000
 -      storage: {{ .Values.oracleRuntime.storage | quote }}
 -{{- end }}
 diff --git a/templates/postgresql.yaml b/templates/postgresql.yaml
-index b64d1ee..1e4448f 100644
+index b64d1ee..f1bd577 100644
 --- a/templates/postgresql.yaml
 +++ b/templates/postgresql.yaml
 @@ -20,27 +20,6 @@ spec:
@@ -261,7 +265,17 @@ index b64d1ee..1e4448f 100644
  kind: Service
  metadata:
    name: kelryvo-postgresql
-@@ -79,17 +58,10 @@ spec:
+@@ -69,6 +48,9 @@ spec:
+         app.kubernetes.io/component: postgresql
+     spec:
+       automountServiceAccountToken: false
++      {{- with .Values.imagePullSecret }}
++      imagePullSecrets: [{name: {{ . | quote }}}]
++      {{- end }}
+       terminationGracePeriodSeconds: 60
+       affinity:
+         {{- include "kelryvo.workerAffinity" . | nindent 8 }}
+@@ -79,17 +61,10 @@ spec:
          fsGroup: 999
          seccompProfile: {type: RuntimeDefault}
        initContainers:
@@ -283,7 +297,7 @@ index b64d1ee..1e4448f 100644
            securityContext:
              allowPrivilegeEscalation: false
              readOnlyRootFilesystem: true
-@@ -99,6 +71,7 @@ spec:
+@@ -99,6 +74,7 @@ spec:
              limits: {cpu: 100m, memory: 64Mi}
            volumeMounts:
              - {name: secrets, mountPath: /run/kelryvo/postgresql, readOnly: true}
@@ -291,7 +305,7 @@ index b64d1ee..1e4448f 100644
        containers:
          - name: postgresql
            image: {{ .Values.postgresql.image | quote }}
-@@ -138,7 +111,7 @@ spec:
+@@ -138,7 +114,7 @@ spec:
          - name: secrets
            secret: {secretName: {{ .Values.postgresql.secretName }}, defaultMode: 0440}
          - name: init
