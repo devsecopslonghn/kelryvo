@@ -20,6 +20,7 @@ pub mod inventory;
 pub mod local;
 pub mod local_credentials;
 pub mod pilot;
+pub mod postgresql;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OperatorUnavailable;

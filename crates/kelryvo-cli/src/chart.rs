@@ -251,12 +251,44 @@ pub(crate) async fn validate(root: &Path, require_native: bool) -> Result<()> {
         pvc["metadata"]["annotations"]["argocd.argoproj.io/sync-wave"].clone(),
         "PG/PVC sync wave",
     )?;
-    require(
-        array(&pg["spec"]["template"]["spec"]["initContainers"][0]["volumeMounts"])?
-            .iter()
-            .all(|v| v["name"] == "secrets"),
-        "PG initializer only mounts secrets",
-    )?;
+    let pg_pod = &pg["spec"]["template"]["spec"];
+    let pg_init = &pg_pod["initContainers"][0];
+    if pg_init["command"][1] == "postgresql-init" {
+        equal(
+            &pg_init["command"],
+            json!(["/opt/kelryvo/bin/kelryvo-operator", "postgresql-init"]),
+            "application-owned PG entrypoint",
+        )?;
+        equal(
+            &pg_init["args"],
+            json!([
+                "/run/kelryvo/postgresql/..data",
+                "/run/kelryvo/postgresql-init"
+            ]),
+            "PG bootstrap paths",
+        )?;
+        require(
+            keys(&pg_init["volumeMounts"], "name")?
+                == BTreeSet::from_iter(["secrets".into(), "init".into()]),
+            "PG initializer isolated mounts",
+        )?;
+        equal(
+            &member(&pg_pod["volumes"], "init")?["emptyDir"]["medium"],
+            json!("Memory"),
+            "private PG SQL memory volume",
+        )?;
+        require(
+            !resources.iter().any(|r| r["kind"] == "ConfigMap"),
+            "no chart-owned executable ConfigMaps",
+        )?;
+    } else {
+        require(
+            array(&pg_init["volumeMounts"])?
+                .iter()
+                .all(|v| v["name"] == "secrets"),
+            "legacy PG initializer only mounts secrets",
+        )?;
+    }
     equal(
         &pg["spec"]["template"]["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"],
         pvc["metadata"]["name"].clone(),
@@ -783,6 +815,11 @@ async fn overlays(chart: &Chart<'_>, pvc: &Value) -> Result<()> {
 }
 
 async fn managed(chart: &Chart<'_>, pvc: &Value, require_native: bool) -> Result<()> {
+    let baseline = chart.render(&[], true).await?;
+    let pg = named(&baseline, "StatefulSet", "kelryvo-postgresql")?;
+    if pg["spec"]["template"]["spec"]["initContainers"][0]["command"][1] == "postgresql-init" {
+        return managed_application(chart, pvc).await;
+    }
     let args = [
         "--set",
         "execution.enabled=true",
@@ -909,6 +946,74 @@ async fn managed(chart: &Chart<'_>, pvc: &Value, require_native: bool) -> Result
     }
     Ok(())
 }
+async fn managed_application(chart: &Chart<'_>, pvc: &Value) -> Result<()> {
+    let args = [
+        "--set",
+        "execution.enabled=true",
+        "--set",
+        "discovery.enabled=true",
+        "--set",
+        "execution.secretName=kelryvo-managed-bootstrap",
+        "--set",
+        "networkPolicy.oracleCIDRs[0]=192.0.2.16/32",
+        "--set",
+        "oracleRuntime.enabled=true",
+        "--set",
+        "oracleRuntime.secretName=kelryvo-oracle-private",
+        "--set",
+        r"app.nodeSelector.kubernetes\.io/arch=amd64",
+    ];
+    chart.render(&args, false).await?;
+    let ready = [
+        args.as_slice(),
+        &[
+            "--set",
+            "oracleRuntime.native=true",
+            "--set",
+            "oracleRuntime.nativeStateClaimName=kelryvo-native-state",
+            "--set",
+            "oracleRuntime.nativeRuntimeClaimName=kelryvo-native-prerequisites",
+        ],
+    ]
+    .concat();
+    let resources = chart.render(&ready, true).await?;
+    let p = pod(&resources)?;
+    equal(
+        &json!(
+            array(&p["containers"])?
+                .iter()
+                .map(|c| c["name"].clone())
+                .collect::<Vec<_>>()
+        ),
+        json!(["app", "oracle-operator"]),
+        "native managed roles",
+    )?;
+    equal(
+        &p["containers"][1]["securityContext"]["capabilities"],
+        json!({"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE"]}),
+        "operator capabilities",
+    )?;
+    let customer = chart
+        .render(&["-f", "values.customer-oracle26.yaml"], true)
+        .await?;
+    let cp = pod(&customer)?;
+    equal(
+        &cp["containers"][1]["command"],
+        json!(["/opt/kelryvo/bin/kelryvo-worker", "installation-watch"]),
+        "customer application controller",
+    )?;
+    equal(
+        named(
+            &customer,
+            "PersistentVolumeClaim",
+            "kelryvo-postgresql-data",
+        )?,
+        pvc.clone(),
+        "customer PG claim retained",
+    )?;
+    native(chart, &args, p, &p["containers"][1], pvc, &Value::Null).await
+}
+
 fn private_mounts(container: &Value) -> Result<()> {
     require(
         array(&container["volumeMounts"])?
@@ -1032,11 +1137,21 @@ async fn native(
         pvc.clone(),
         "native retained PG PVC",
     )?;
-    equal(
-        named(&r, "PersistentVolumeClaim", "kelryvo-oracle-state")?,
-        state.clone(),
-        "native retained operator PVC",
-    )?;
+    if state.is_null() {
+        require(
+            !r.iter().any(|r| {
+                r["kind"] == "PersistentVolumeClaim"
+                    && r["metadata"]["name"] == "kelryvo-oracle-state"
+            }),
+            "no implicit legacy state claim",
+        )?;
+    } else {
+        equal(
+            named(&r, "PersistentVolumeClaim", "kelryvo-oracle-state")?,
+            state.clone(),
+            "native retained operator PVC",
+        )?;
+    }
     let reviewed = chart
         .render(
             &[

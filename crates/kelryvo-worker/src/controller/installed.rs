@@ -557,12 +557,34 @@ pub async fn watch(path: &Path) -> Result<()> {
         tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}};
         let _ = stop.send(true);
     });
+    let result = watch_until_stopped(path, &mut stopped).await;
+    signals.abort();
+    result
+}
+
+async fn wait_for_stop(stopped: &mut watch::Receiver<bool>) {
+    while !*stopped.borrow_and_update() {
+        if stopped.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn watch_until_stopped(path: &Path, stopped: &mut watch::Receiver<bool>) -> Result<()> {
     let loaded = Native::load(path, stopped.clone()).await;
     let (mut p, state) = match loaded {
         Ok(loaded) => loaded,
-        Err(error) => {
-            signals.abort();
-            return Err(error);
+        Err(_) => {
+            // A rejected installation must block Oracle work, not retire the
+            // sidecar and remove a metadata-ready API from Service endpoints.
+            // Repair inputs and explicitly restart; never retry an uncertain
+            // setup or reinterpret a private journal automatically.
+            println!(
+                "{}",
+                json!({"status":"OPERATOR_CONFIGURATION_UNAVAILABLE_REQUIRES_RESTART","oracleMigrationExecution":"NOT_RUN"})
+            );
+            wait_for_stop(stopped).await;
+            return Ok(());
         }
     };
     let pool = p.pool.clone();
@@ -599,11 +621,13 @@ pub async fn watch(path: &Path) -> Result<()> {
             || p.installer_poisoned
             || *stopped.borrow()
         {
+            // Keep the lock and poisoned state until shutdown. Exiting here
+            // would restart the container and could also disrupt the web/API.
+            wait_for_stop(stopped).await;
             break;
         }
         tokio::select! {_=stopped.changed()=>break,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
     }
-    signals.abort();
     pool.close().await;
     Ok(())
 }
@@ -611,6 +635,34 @@ pub async fn watch(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn rejected_startup_stays_alive_until_explicit_shutdown() {
+        let (stop, mut stopped) = watch::channel(false);
+        let mut controller = Box::pin(watch_until_stopped(
+            Path::new("/nonexistent-kelryvo-controller/request.json"),
+            &mut stopped,
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut controller)
+                .await
+                .is_err(),
+            "rejected configuration must not exit and withdraw the API endpoint"
+        );
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), controller)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retirement_wait_observes_an_already_delivered_stop() {
+        let (_stop, mut stopped) = watch::channel(true);
+        tokio::time::timeout(Duration::from_secs(1), wait_for_stop(&mut stopped))
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn a_dangling_journal_cannot_restart_provisioning_from_empty_state() {
         let (root, _) = crate::installation_test_support::fixture();
