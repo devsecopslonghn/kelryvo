@@ -86,7 +86,7 @@ aside button[aria-current="page"], .tabs button[aria-current="page"] { backgroun
 aside p { margin: .3rem .65rem; font-size: .85rem; overflow-wrap: anywhere; }
 .sidebar-account { margin-top: auto; padding-top: 2rem; }
 .project-switcher { font-size: .8rem; margin-bottom: .35rem; }
-main { padding: 2.8rem clamp(1rem, 4vw, 4rem); min-width: 0; }
+main { overflow-wrap: anywhere; padding: 2.8rem clamp(1rem, 4vw, 4rem); min-width: 0; }
 header { margin-bottom: 2rem; }
 .workspace-topbar {
   position: sticky;
@@ -103,7 +103,7 @@ header { margin-bottom: 2rem; }
 }
 .workspace-topbar strong { min-width: 0; overflow-wrap: anywhere; }
 .workspace-toolbar { display: flex; gap: .5rem; margin-left: auto; flex-shrink: 0; }
-.navigation-toggle, .navigation-backdrop { display: none; }
+.navigation-close, .navigation-toggle, .navigation-backdrop { display: none; }
 .login-toolbar { display: flex; justify-content: flex-end; padding: 1rem; }
 h1 { font-size: 2.1rem; letter-spacing: -.035em; margin: .25rem 0; overflow-wrap: anywhere; }
 h2 { font-size: 1.2rem; margin: 0 0 1rem; }
@@ -113,6 +113,7 @@ header p { color: var(--muted); max-width: 70ch; }
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(245px, 100%), 1fr)); gap: 1rem; }
 .cards article, section, article { background: var(--bg-surface); border: 1px solid var(--line); border-radius: 8px; padding: 1.5rem; margin: 0 0 1.25rem; min-width: 0; }
 .cards article { margin: 0; }
+form, label { min-width: 0; grid-template-columns: minmax(0, 1fr); }
 form { display: grid; gap: 1rem; max-width: 680px; }
 label { display: grid; gap: .35rem; font-size: .9rem; font-weight: 600; }
 input, textarea, select { width: 100%; padding: .7rem .8rem; background: var(--bg-surface); border: 1px solid var(--border-strong); border-radius: 5px; color: var(--ink); min-width: 0; }
@@ -127,34 +128,56 @@ summary { cursor: pointer; }
 .error { background: var(--bad-bg); color: var(--bad-text); border: 1px solid var(--bad-border); max-width: 900px; }
 .muted { color: var(--muted); font-size: .9rem; }
 .tabs { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1.5rem; }
-.table-wrap { overflow: auto; }
+.table-wrap { max-width: 100%; overflow-x: auto; }
+.table-wrap:focus-visible { outline: 3px solid var(--border-focus); }
+.table-wrap table { min-width: 34rem; }
+.table-wrap th, .table-wrap td { min-width: 8rem; }
+.decision-record { margin-top: 1rem; background: var(--bg-subtle); }
+.decision-record h4 { margin-top: 0; }
+.decision-record code { display: inline-block; max-width: 100%; padding: .1rem .4rem; background: var(--bg-surface); border: 1px solid var(--line); border-radius: 4px; }
+.decision-reason { white-space: pre-wrap; margin-bottom: 0; }
+html { scroll-padding-top: 5rem; }
+main button { max-width: 100%; white-space: normal; }
+
 table { width: 100%; border-collapse: collapse; font-size: .88rem; }
 th { text-align: left; font-size: .75rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 th, td { padding: .8rem; border-bottom: 1px solid var(--line); vertical-align: top; }
 td { max-width: 380px; overflow-wrap: anywhere; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; background: var(--bg-subtle); padding: 1rem; border-radius: 5px; }
-article button + button { margin-left: .5rem; }
+article button + button { margin: .25rem 0 .25rem .5rem; max-width: calc(100% - .5rem); }
 section + section { margin-top: 1rem; }
 .project-receipt, .project-card { overflow-wrap: anywhere; }
 fieldset { min-width: 0; max-width: 100%; margin: 0; }
-@media (max-width: 760px) {
+@media (max-width: 768px) {
   .app-shell { grid-template-columns: minmax(0, 1fr); }
   aside {
     position: fixed;
-    inset: 64px auto 0 0;
-    height: calc(100dvh - 64px);
+    inset: 0 auto 0 0;
+    height: 100dvh;
     width: min(300px, 85vw);
     padding: 1rem;
-    z-index: 40;
+    z-index: 60;
     visibility: hidden;
     transform: translateX(-100%);
   }
+  body:has(.navigation-open) { overflow: hidden; }
+  .navigation-close { display: block; position: absolute; top: 1rem; right: .7rem; font-size: .85rem; }
   .navigation-open aside { visibility: visible; transform: translateX(0); }
   .navigation-toggle { display: inline-block; padding: .5rem .7rem; }
-  .navigation-open .navigation-backdrop { display: block; position: fixed; inset: 64px 0 0; border: 0; border-radius: 0; background: #0f172a66; z-index: 30; }
+  .navigation-open .navigation-backdrop { display: block; position: fixed; inset: 0; border: 0; border-radius: 0; background: #0f172a66; z-index: 50; }
   main { padding: 1.5rem 1rem; }
   .workspace-topbar { min-height: 64px; padding: .5rem 1rem; margin: -1.5rem -1rem 1.5rem; gap: .5rem; }
-  .workspace-topbar strong { font-size: .85rem; }
+  .workspace-topbar strong { font-size: .85rem; overflow-wrap: normal; }
+  .tabs { position: relative; flex-wrap: nowrap; overflow-x: auto; padding: .4rem; margin: 0 -.4rem .8rem; }
+  .tabs button { flex: none; white-space: nowrap; padding-inline: .8rem; }
+  .cards article, section, article { padding: .9rem; }
+  .table-wrap { padding-bottom: .4rem; border-right: 2px solid var(--border-strong); }
+  .table-wrap th { white-space: nowrap; }
+  .migration-history-row a { display: inline-block; padding: .6rem; }
+  .workspace-topbar { padding-inline: .75rem; gap: .35rem; }
+  .workspace-toolbar button { min-height: 44px; }
+  .navigation-toggle { min-height: 44px; min-width: 44px; }
+  header { margin-bottom: .75rem; }
   .workspace-toolbar { gap: .3rem; }
   .workspace-toolbar button { padding: .5rem; font-size: .8rem; }
   .login-card { margin: 3vh 1rem; padding: 1.5rem; }

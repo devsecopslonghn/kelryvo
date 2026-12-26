@@ -206,7 +206,7 @@ pub(super) async fn action(
             model.borrow_mut().set_session(Some(session));
             model.borrow_mut().data = Value::Null;
             workflow_location::prepare_login(model);
-            load(model).await?;
+            super::load(model).await?;
         }
         Action::Setup => {
             api(

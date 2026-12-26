@@ -126,10 +126,44 @@ pub(super) fn project_view(project_id: &str, tab: &str, data: &Value, actor: &Va
             button("projects", "Back to projects", "")
         );
     }
+    let mut html = header(project_id, tab, &data["project"]);
+    html.push_str(&project_lifecycle::banner(data));
+    content(&mut html, project_id, tab, data, actor);
+    html
+}
+
+pub(super) fn load_panel(state: &State, id: &str, tab: &str) -> String {
+    let mut html = state
+        .appearance
+        .projects
+        .iter()
+        .find(|p| p["id"] == id)
+        .map(|p| header(id, tab, p))
+        .unwrap_or_default();
+    let subject = match tab {
+        "targets" => "assigned targets",
+        "workspace" => "project drafts",
+        _ => "project details",
+    };
+    if state.project_load == ProjectLoad::Reading {
+        html.push_str(&format!(r#"<p role="status">Loading {subject}…</p>"#));
+    } else {
+        html.push_str(&format!("<p>Could not load {subject}.</p>"));
+        html.push_str(&button(
+            "refresh-workspace",
+            &format!("Retry loading {subject}"),
+            "",
+        ));
+    }
+    html
+}
+
+fn header(project_id: &str, tab: &str, project: &Value) -> String {
     let mut html = format!(
-        "<header><p class=\"eyebrow\">Project</p><h1>{}</h1><p>{}</p></header><nav class=\"tabs\">",
-        e(&data["project"]["name"]),
-        e(&data["project"]["description"])
+        "<header><p class=\"eyebrow\">Projects / {}</p><h1>{}</h1><p>{}</p></header><nav class=\"tabs\" aria-label=\"Project navigation\">",
+        e(&project["name"]),
+        e(&project["name"]),
+        e(&project["description"])
     );
     for (key, label) in [
         ("overview", "Overview"),
@@ -154,7 +188,10 @@ pub(super) fn project_view(project_id: &str, tab: &str, data: &Value, actor: &Va
         ));
     }
     html.push_str("</nav>");
-    html.push_str(&project_lifecycle::banner(data));
+    html
+}
+
+fn content(html: &mut String, project_id: &str, tab: &str, data: &Value, actor: &Value) {
     match tab {
         "setup" => html.push_str(&instances_view(data)),
         "workspace" => html.push_str(&draft_editor::view(data)),
@@ -262,6 +299,7 @@ pub(super) fn project_view(project_id: &str, tab: &str, data: &Value, actor: &Va
                         "Open originating draft",
                     ));
                 }
+                html.push_str(&crate::workflow::decision_record(plan));
                 html.push_str(&plans::review_panel(data, plan));
                 let readiness = &data["readinessByPlan"][pid];
                 if readiness.is_object() && data["releaseDetail"]["id"] == plan["releaseId"] {
@@ -576,7 +614,7 @@ pub(super) fn project_view(project_id: &str, tab: &str, data: &Value, actor: &Va
             ));
             html.push_str(&format!(
                 "<fieldset {}>",
-                if project_lifecycle::write(data) {
+                if project_lifecycle::manage(data) {
                     ""
                 } else {
                     "disabled"
@@ -627,5 +665,4 @@ pub(super) fn project_view(project_id: &str, tab: &str, data: &Value, actor: &Va
             html.push_str(&project_lifecycle::view(data, actor));
         }
     }
-    html
 }

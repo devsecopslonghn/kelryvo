@@ -15,6 +15,7 @@ pub(super) fn read() -> Value {
         return Value::Null;
     };
     let mut context = json!({"page":params.get("page").unwrap_or_else(|| "workspace".into())});
+    context["defaultProject"] = hash.is_empty().into();
     for key in ["project", "target", "draft", "release", "plan"] {
         if let Some(value) = params.get(key).filter(|v| kelryvo_core::uuid(&json!(v))) {
             context[key] = value.to_ascii_lowercase().into();

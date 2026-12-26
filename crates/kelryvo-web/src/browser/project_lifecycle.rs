@@ -18,7 +18,7 @@ pub(super) fn write(data: &Value) -> bool {
         && data["projectRecovery"]["state"] == "ACTIVE"
 }
 
-fn manage(data: &Value) -> bool {
+pub(super) fn manage(data: &Value) -> bool {
     write(data) && data["projectSession"]["actor"]["role"] == "developer"
 }
 
