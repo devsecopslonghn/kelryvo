@@ -95,6 +95,25 @@ pub async fn run(pool: &PgPool, app: &Router, parent: Uuid) {
     compare(app, "PUT", &source, Some(b.clone()), TOKEN, "developer").await;
     let base = format!("/api/projects/{project}/profiles");
     let input = json!({"name":"  Native profile 😀  ","environmentId":environment,"engine":"oracle","host":"Native.Example.Invalid","port":1521.0,"service":"FIXTURE","username":"APP","credentialRef":"secret://private-configuration-canary","reason":"Native fixture\ncreation"});
+    let initial = counts(pool, project).await;
+    for (actor, status, code) in [
+        (APPROVER, StatusCode::FORBIDDEN, "DEVELOPER_REQUIRED"),
+        (OTHER_TOKEN, StatusCode::NOT_FOUND, "NOT_FOUND"),
+    ] {
+        let denied = request(
+            app,
+            "POST",
+            &base,
+            Some(input.clone()),
+            Some(actor),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(denied.0, status);
+        assert_eq!(denied.2["error"], code);
+    }
+    assert_eq!(counts(pool, project).await, initial);
     let mut retirement = input.clone();
     retirement["name"] = json!("Native legacy retirement");
     let made = native(app, "POST", &base, retirement).await;

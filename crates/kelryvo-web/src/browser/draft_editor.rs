@@ -629,6 +629,9 @@ pub(super) fn view(data: &Value) -> String {
         }
         html.push_str("<p id=\"draft-correction-readonly\" hidden>Your access or project state allows inspection only.</p></section>");
     }
+    if array(data, "drafts").is_empty() {
+        html.push_str("<p class=\"muted\">No saved SQL drafts in this project.</p>");
+    }
     for draft in array(data, "drafts") {
         html.push_str(&format!(
             "<article><h3>{}</h3><p>Revision {}</p>{}</article>",

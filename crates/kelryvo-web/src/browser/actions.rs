@@ -109,6 +109,7 @@ pub(super) enum Action {
     OpenDraftSource,
     OpenExecutionAttempt,
     OpenHistoryPlan,
+    OpenLocation,
     OpenHistoryRequest,
     OpenIdentityProvider,
     OpenInboxPlan,
@@ -199,6 +200,10 @@ pub(super) async fn dispatch(
         Action::OpenPlanReview => {
             load(model).await?;
             plans::open_review(model, id).await?;
+        }
+        Action::OpenLocation => {
+            workflow_location::prepare_login(model);
+            load(model).await?;
         }
         Action::SwitchProject => shell::switch(model, id).await?,
         Action::RefreshWorkspace => {

@@ -9,20 +9,18 @@ pub(super) struct Appearance {
     dark: bool,
     navigation: bool,
     pub(super) projects: Vec<Value>,
-    selected: String,
     rendered_route: Option<Route>,
 }
 impl Appearance {
+    pub(super) fn navigation_open(&self) -> bool {
+        self.navigation
+    }
     pub(super) fn clear_access(&mut self) {
         self.projects.clear();
-        self.selected.clear();
         self.navigation = false;
     }
     pub(super) fn missing(&mut self, project: &str) {
         self.projects.retain(|p| p["id"] != project);
-        if self.selected == project {
-            self.selected.clear();
-        }
     }
 }
 pub(super) fn nav_button(action: &str, label: &str, id: &str, current: bool) -> String {
@@ -60,11 +58,17 @@ pub(super) fn start(state: &super::State) -> String {
             ""
         }
     );
+    let selected = match &state.route {
+        Route::Project(id, _) => Some(id.as_str()),
+        Route::Instances => state.data["projectId"].as_str(),
+        Route::Connections => state.data["connectionProjectId"].as_str(),
+        _ => None,
+    };
     for project in &appearance.projects {
         html.push_str(&format!(
             "<option value=\"{}\"{}>{}{}</option>",
             e(&project["id"]),
-            if project["id"] == appearance.selected {
+            if selected.is_some_and(|id| project["id"] == id) {
                 " selected"
             } else {
                 ""
@@ -109,7 +113,7 @@ pub(super) fn start(state: &super::State) -> String {
         html.push_str(&nav_button(action, label, "", selected));
     }
     let actor = &state.session.as_ref().unwrap_or(&Value::Null)["actor"];
-    html.push_str(&format!("</nav><div class=\"sidebar-account\"><p>{}</p><p>{}</p>{}</div></aside><main id=\"workspace-main\"><header class=\"workspace-topbar\"><button type=\"button\" class=\"navigation-toggle\" data-action=\"toggle-navigation\" aria-label=\"Open navigation\" aria-controls=\"workspace-sidebar\" aria-expanded=\"{}\"><svg aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\"><path d=\"M4 6h16M4 12h16M4 18h16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/></svg></button><strong>{}</strong><div class=\"workspace-toolbar\">{}<button type=\"button\" data-action=\"refresh-workspace\" aria-label=\"Refresh workspace\">↻ Refresh</button></div></header><button type=\"button\" class=\"navigation-backdrop\" data-action=\"close-navigation\" aria-label=\"Close navigation\"></button>",e(&actor["name"]),e(&actor["role"]),nav_button("logout","Sign out","",false),appearance.navigation,title(&state.route),theme_button(appearance.dark)));
+    html.push_str(&format!("</nav><div class=\"sidebar-account\"><p>{}</p><p>{}</p>{}</div><button type=\"button\" class=\"navigation-close\" data-action=\"close-navigation\">Close menu</button></aside><button type=\"button\" class=\"navigation-backdrop\" data-action=\"close-navigation\" aria-label=\"Close navigation\" tabindex=\"-1\"></button><main id=\"workspace-main\"><header class=\"workspace-topbar\"><button type=\"button\" class=\"navigation-toggle\" data-action=\"toggle-navigation\" aria-label=\"Open navigation\" aria-controls=\"workspace-sidebar\" aria-expanded=\"{}\"><svg aria-hidden=\"true\" width=\"18\" height=\"18\" viewBox=\"0 0 24 24\"><path d=\"M4 6h16M4 12h16M4 18h16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"/></svg></button><strong>{}</strong><div class=\"workspace-toolbar\">{}<button type=\"button\" data-action=\"refresh-workspace\" aria-label=\"Refresh workspace\">↻ Refresh</button></div></header>",e(&actor["name"]),e(&actor["role"]),nav_button("logout","Sign out","",false),appearance.navigation,title(&state.route),theme_button(appearance.dark)));
     html
 }
 fn title(route: &Route) -> &str {
@@ -121,6 +125,7 @@ fn title(route: &Route) -> &str {
         Route::Review => "Review inbox",
         Route::Identity => "Identity providers",
         Route::Project(_, tab) => match tab.as_str() {
+            "setup" => "Target setup",
             "workspace" => "SQL Workspace",
             "plans" => "Plans",
             "releases" => "Releases",
@@ -159,6 +164,13 @@ fn patch(model: &Model) {
             let _ = shell.class_list().add_1("navigation-open");
         } else {
             let _ = shell.class_list().remove_1("navigation-open");
+        }
+    }
+    if let Some(main) = document().get_element_by_id("workspace-main") {
+        if appearance.navigation {
+            let _ = main.set_attribute("inert", "");
+        } else {
+            let _ = main.remove_attribute("inert");
         }
     }
     if let Ok(Some(button)) = document().query_selector("[data-action='toggle-navigation']") {
@@ -209,6 +221,16 @@ pub(super) fn after_render(model: &Model) {
         changed
     };
     patch(model);
+    // Rendering replaces the tab strip, including its horizontal offset.
+    if let Ok(Some(active)) = document().query_selector(".tabs [aria-current]")
+        && let Some(tabs) = active.parent_element()
+        && tabs.scroll_width() > tabs.client_width()
+        && let Some(button) = active.dyn_ref::<web_sys::HtmlElement>()
+    {
+        tabs.set_scroll_left(
+            button.offset_left() - (tabs.client_width() - button.offset_width()) / 2,
+        );
+    }
     if changed {
         window().scroll_to_with_x_and_y(0.0, 0.0);
     }
@@ -230,20 +252,13 @@ pub(super) fn local_action(model: &Model, action: &str) -> bool {
         _ => return false,
     }
     patch(model);
-    true
-}
-pub(super) fn selected(model: &Model, data: &Value) {
-    let mut state = model.borrow_mut();
-    if let Route::Project(project, _) = &state.route {
-        let project = project.clone();
-        if data["project"]["id"] == project {
-            state.appearance.selected = project;
-        }
-    } else if matches!(state.route, Route::Instances)
-        && let Some(project) = data["projectId"].as_str()
+    if action == "toggle-navigation"
+        && let Some(select) = document().get_element_by_id("active-project")
+        && let Some(el) = select.dyn_ref::<web_sys::HtmlElement>()
     {
-        state.appearance.selected = project.to_owned();
+        let _ = el.focus();
     }
+    true
 }
 pub(super) async fn inventory(model: &Model, data: &Value) -> Result<(), String> {
     let route = model.borrow().route.clone();
@@ -255,15 +270,6 @@ pub(super) async fn inventory(model: &Model, data: &Value) -> Result<(), String>
     } else if model.borrow().appearance.projects.is_empty() {
         let response = api(model, "GET", "/api/projects", None, None).await?;
         model.borrow_mut().appearance.projects = array(&response, "projects").to_vec();
-    }
-    let mut state = model.borrow_mut();
-    if !state
-        .appearance
-        .projects
-        .iter()
-        .any(|p| p["id"] == state.appearance.selected)
-    {
-        state.appearance.selected.clear();
     }
     Ok(())
 }
@@ -291,7 +297,6 @@ pub(super) async fn switch(model: &Model, project: &str) -> Result<(), String> {
         let mut state = model.borrow_mut();
         state.route = route;
         state.data = Value::Null;
-        state.appearance.selected = project.into();
     }
     load(model).await
 }

@@ -10,7 +10,7 @@ use wasm_bindgen::JsCast;
 use web_sys::{Element, Event, HtmlInputElement};
 
 fn manage(data: &Value) -> bool {
-    project_lifecycle::write(data) && data["projectSession"]["actor"]["role"] == "developer"
+    project_lifecycle::manage(data)
 }
 fn status(profile: &Value) -> &str {
     profile["status"]
@@ -181,9 +181,7 @@ pub(super) fn view(data: &Value) -> String {
         "Refresh deployment profiles",
         "",
     ));
-    if manage(data) {
-        html.push_str(&configuration::create_profile(data));
-    }
+    html.push_str(&configuration::create_profile(data));
     html.push_str(&format!("<section aria-label=\"Filter deployment profiles\"><label for=\"profile-search\">Search profiles</label><input type=\"search\" id=\"profile-search\" value=\"{}\"><label for=\"profile-filter-environment\">Profile environment filter</label><select id=\"profile-filter-environment\"><option value=\"\">All environments</option>",e(&filters["search"])));
     for env in array(data, "environments") {
         html.push_str(&format!(

@@ -1,7 +1,7 @@
 //! Source and connection configuration, shared by project and instance pages.
 use super::{
-    Model, Route, api, array, button, e, escape, form, load, load_instance_project, s, segment,
-    value,
+    Model, Route, api, array, button, e, escape, form, load, load_instance_project,
+    project_lifecycle, s, segment, value,
 };
 use crate::browser::actions::Action;
 use serde_json::{Value, json};
@@ -37,6 +37,36 @@ async fn refresh(model: &Model, p: &str, kind: &str, id: &str) -> Result<(), Str
     state.data["managedScope"] = json!({"project":p,"kind":kind,"id":id});
     Ok(())
 }
+// Recheck the rendered form before sending any profile data. Only the
+// transactional POST can authorize the write if access changes again.
+async fn create_checked(model: &Model, id: &str, fields: Value) -> Result<Value, String> {
+    {
+        let state = model.borrow();
+        if state.data["project"]["id"] != id || !project_lifecycle::manage(&state.data) {
+            return Err("DEVELOPER REQUIRED".into());
+        }
+    }
+    let base = format!("/api/projects/{}", segment(id));
+    let mut fresh = api(model, "GET", &base, None, None).await?;
+    project_lifecycle::load_facts(model, &mut fresh).await?;
+    if fresh["project"]["id"] != id || !project_lifecycle::manage(&fresh) {
+        let mut state = model.borrow_mut();
+        for key in ["project", "projectSession", "projectRecovery"] {
+            state.data[key] = fresh[key].take();
+        }
+        state.data["managedConnection"] = Value::Null;
+        return Err("ACCESS CHANGED".into());
+    }
+    api(
+        model,
+        "POST",
+        &format!("{base}/profiles"),
+        Some(fields),
+        None,
+    )
+    .await
+}
+
 pub(super) async fn action(
     model: &Model,
     action: Action,
@@ -59,14 +89,14 @@ pub(super) async fn action(
         return Ok(());
     }
     if action == Action::CreateDeploymentProfile {
-        let result = api(
-            model,
-            "POST",
-            &format!("/api/projects/{}/profiles", segment(&p)),
-            Some(fields),
-            None,
-        )
-        .await?;
+        let result = create_checked(model, &p, fields).await.map_err(|error| {
+            let mut state = model.borrow_mut();
+            let status = state.last_api_status;
+            if matches!(status, Some(403 | 404)) {
+                state.data = Value::Null;
+            }
+            crate::workflow::profile_error(status, &error).to_owned()
+        })?;
         if matches!(model.borrow().route, Route::Instances) {
             load_instance_project(model, &p).await?;
         } else {
@@ -149,7 +179,7 @@ fn endpoint_fields(prefix: &str, c: &Value) -> String {
         &format!("{prefix}-credential"),
         "Credential reference",
         &Value::Null,
-        false,
+        prefix == "new-profile",
     ));
     html.push_str("<p>Enter an operator credential reference. A blank reference keeps the current credential when editing.</p>");
     html
@@ -182,7 +212,7 @@ pub(super) fn view(data: &Value, actor: &Value) -> String {
         e(&source["folder"]),
         e(&source["generation"])
     ));
-    let manage = actor["role"] == "developer" && data["project"]["archivedAt"].is_null();
+    let manage = actor["role"] == "developer" && project_lifecycle::manage(data);
     if manage {
         let mut fields="<label for=\"source-repository\">Source repository</label><select id=\"source-repository\" required><option value=\"\">Choose a local repository</option>".to_owned();
         for r in array(data, "repositories") {
@@ -205,8 +235,8 @@ pub(super) fn view(data: &Value, actor: &Value) -> String {
             true,
         ));
         html.push_str(&form("save-project-source", &fields, "Save source binding"));
-        html.push_str(&create_profile(data));
     }
+    html.push_str(&create_profile(data));
     html.push_str("<h3>Deployment profiles</h3>");
     for c in array(data, "profiles") {
         html.push_str(&format!(
@@ -333,6 +363,9 @@ pub(super) fn panel(data: &Value) -> String {
     html
 }
 pub(super) fn create_profile(data: &Value) -> String {
+    if !project_lifecycle::manage(data) {
+        return "<p class=\"muted\">Read only. Creating an Oracle deployment profile requires Developer access to this active project and an active workspace.</p>".into();
+    }
     let fields = endpoint_fields("new-profile", &json!({"port":1521}))
         + &environment("new-profile", array(data, "environments"), &Value::Null)
         + &input("new-profile-reason", "Creation reason", &Value::Null, true);

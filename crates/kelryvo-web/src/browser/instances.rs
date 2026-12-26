@@ -386,6 +386,9 @@ pub(super) async fn load_instance_project(model: &Model, project: &str) -> Resul
         None,
     )
     .await?;
+    if project_data["project"]["id"] != project {
+        return Err("Project context unavailable. Refresh your projects.".into());
+    }
     let mut data = json!({"instances":[],"credentialEntryAvailable":false});
     data["project"] = project_data["project"].clone();
     project_lifecycle::load_facts(model, &mut data).await?;
@@ -425,7 +428,7 @@ pub(super) async fn load_instance_project(model: &Model, project: &str) -> Resul
         .clone();
     data["projects"] = projects;
     data["projectId"] = project.into();
-    shell::selected(model, &data);
+    shell::inventory(model, &data).await?;
     model.borrow_mut().data = data;
     Ok(())
 }

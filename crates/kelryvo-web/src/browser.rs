@@ -48,6 +48,14 @@ enum Route {
     Review,
     Identity,
 }
+#[derive(Default, PartialEq)]
+enum ProjectLoad {
+    #[default]
+    Ready,
+    Reading,
+    Failed,
+}
+
 struct State {
     session: Option<Value>,
     methods: Value,
@@ -55,6 +63,9 @@ struct State {
     data: Value,
     error: String,
     busy: bool,
+    project_load: ProjectLoad,
+    navigation: bool,
+    sequence: u64,
     notice: String,
     project_receipts: Vec<Value>,
     workflow_restore: Value,
@@ -241,6 +252,9 @@ async fn api(
     body: Option<Value>,
     bearer: Option<&str>,
 ) -> Result<Value, String> {
+    // Only project reads may be superseded. Check both async boundaries,
+    // including error responses, before touching shared session or view state.
+    let sequence = model.borrow().sequence;
     model.borrow_mut().last_api_status = None;
     let options = RequestInit::new();
     options.set_method(method);
@@ -288,6 +302,9 @@ async fn api(
         .map_err(|_| "Connection unavailable".to_owned())?
         .dyn_into()
         .map_err(|_| "Invalid response".to_owned())?;
+    if model.borrow().sequence != sequence {
+        return Err("Navigation cancelled".into());
+    }
     model.borrow_mut().last_api_status = Some(response.status());
     if response.status() == 204 {
         return Ok(Value::Null);
@@ -297,8 +314,10 @@ async fn api(
         .map_err(|_| "Invalid response")?
         .as_string()
         .ok_or("Invalid response")?;
-    let json: Value =
-        serde_json::from_str(&raw).map_err(|_| "Unexpected server response".to_owned())?;
+    if model.borrow().sequence != sequence {
+        return Err("Navigation cancelled".into());
+    }
+    let json = serde_json::from_str::<Value>(&raw);
     if !response.ok() {
         let mut state = model.borrow_mut();
         if response.status() == 401 {
@@ -328,12 +347,12 @@ async fn api(
             state.data["managedConnection"] = Value::Null;
             state.data["managedScope"] = Value::Null;
         }
-        return Err(json["error"]
+        return Err(json.unwrap_or_default()["error"]
             .as_str()
             .unwrap_or("Request failed")
             .replace('_', " "));
     }
-    Ok(json)
+    json.map_err(|_| "Unexpected server response".to_owned())
 }
 
 fn input(id: &str, label: &str, kind: &str, required: bool) -> String {
@@ -413,7 +432,7 @@ fn records(rows: &[Value], columns: &[(&str, &str)]) -> String {
     if rows.is_empty() {
         return "<p class=\"muted\">No records.</p>".into();
     }
-    let mut html = "<div class=\"table-wrap\"><table><thead><tr>".to_owned();
+    let mut html = "<div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Scrollable records\"><table><thead><tr>".to_owned();
     for (_, label) in columns {
         html.push_str(&format!("<th>{}</th>", escape(label)));
     }
@@ -486,14 +505,20 @@ fn render(model: &Model) {
                 escape(&state.notice)
             ));
         }
-        if state.busy {
+        if state.busy && state.project_load != ProjectLoad::Reading {
             html.push_str("<p role=\"status\">Loading…</p>");
         }
-        if let Route::Project(project, _) = &state.route {
+        if let Route::Project(project, _) = &state.route
+            && state.project_load == ProjectLoad::Ready
+            && state.data["project"]["id"] == *project
+        {
             html.push_str(&preparation::progress(&state.preparations, project));
         }
         html.push_str(&match &state.route {
             Route::Projects => projects::view(&state.data, &state.project_receipts),
+            Route::Project(id, tab) if state.project_load != ProjectLoad::Ready => {
+                projects::load_panel(&state, id, tab)
+            }
             Route::Project(id, tab) => project_view(id, tab, &state.data, &session["actor"]),
             Route::Account => account::view(&state.data, session),
             Route::Instances => format!(
@@ -536,6 +561,16 @@ fn render(model: &Model) {
                 .item(index)
                 .and_then(|node| node.dyn_into::<Element>().ok())
             {
+                if state.navigation
+                    && state.project_load == ProjectLoad::Reading
+                    && (control.id() == "active-project"
+                        || matches!(
+                            control.get_attribute("data-action").as_deref(),
+                            Some("toggle-navigation" | "close-navigation" | "projects" | "tab")
+                        ))
+                {
+                    continue;
+                }
                 let _ = control.set_attribute("disabled", "");
             }
         }
@@ -565,8 +600,54 @@ fn render(model: &Model) {
 }
 
 async fn load(model: &Model) -> Result<(), String> {
+    let (sequence, location) = {
+        let mut state = model.borrow_mut();
+        state.project_load = ProjectLoad::Ready;
+        (state.sequence, state.workflow_restore.take())
+    };
+    // A bare entry opens the first active assignment. Explicit links and
+    // the Projects list never silently fall back to another project.
+    if matches!(model.borrow().route, Route::Projects) && location["defaultProject"] == true {
+        let inventory = api(model, "GET", "/api/projects", None, None).await?;
+        shell::inventory(model, &inventory).await?;
+        if let Some(project) = array(&inventory, "projects")
+            .iter()
+            .find(|p| p["archivedAt"].is_null())
+        {
+            model.borrow_mut().route = Route::Project(s(&project["id"]).into(), "overview".into());
+        } else {
+            return load_projects(model, inventory).await;
+        }
+    }
     let route = model.borrow().route.clone();
-    let location = model.borrow_mut().workflow_restore.take();
+    if matches!(route, Route::Project(_, _)) {
+        model.borrow_mut().project_load = ProjectLoad::Reading;
+        render(model);
+    }
+    let result = read_route(model, &location).await;
+    let mut state = model.borrow_mut();
+    if sequence == state.sequence && matches!(route, Route::Project(_, _)) {
+        state.project_load = if result.is_err() && state.session.is_some() {
+            state.data = Value::Null;
+            state.workflow_restore = location;
+            ProjectLoad::Failed
+        } else {
+            ProjectLoad::Ready
+        };
+    }
+    result
+}
+
+async fn load_projects(model: &Model, mut data: Value) -> Result<(), String> {
+    data["projectSearch"] = model.borrow().data["projectSearch"].clone();
+    project_lifecycle::load_facts(model, &mut data).await?;
+    shell::inventory(model, &data).await?;
+    model.borrow_mut().data = data;
+    Ok(())
+}
+
+async fn read_route(model: &Model, location: &Value) -> Result<(), String> {
+    let route = model.borrow().route.clone();
     if let Route::Project(project, tab) = &route
         && tab == "setup"
     {
@@ -590,14 +671,16 @@ async fn load(model: &Model) -> Result<(), String> {
     };
     let selected_route = model.borrow().route.clone();
     if matches!(&selected_route, Route::Projects) {
-        data["projectSearch"] = model.borrow().data["projectSearch"].clone();
-        project_lifecycle::load_facts(model, &mut data).await?;
+        return load_projects(model, data).await;
     }
     if matches!(selected_route, Route::Instances | Route::Connections) {
         let projects = api(model, "GET", "/api/projects", None, None).await?;
         data["projects"] = projects["projects"].clone();
     }
     if let Route::Project(id, tab) = selected_route {
+        if data["project"]["id"] != id {
+            return Err("Project context unavailable. Refresh your projects.".into());
+        }
         if tab == "references" {
             schema_references::load_facts(model, &mut data, &id).await?;
         }
@@ -607,7 +690,7 @@ async fn load(model: &Model) -> Result<(), String> {
         if tab == "audit" {
             audit::load_facts(model, &mut data, &id).await?;
         }
-        if tab == "overview" {
+        if tab == "overview" || tab == "configuration" {
             project_lifecycle::load_facts(model, &mut data).await?;
         }
         if tab == "connections" {
@@ -639,9 +722,12 @@ async fn load(model: &Model) -> Result<(), String> {
                 None,
             )
             .await?;
+            if !bindings["bindings"].is_array() {
+                return Err("Target inventory unavailable.".into());
+            }
             data["targetBindings"] = bindings["bindings"].clone();
             data["bindingNext"] = bindings["nextCursor"].clone();
-            workflow_location::target(model, &mut data, &location, &id, &tab).await?;
+            workflow_location::target(model, &mut data, location, &id, &tab).await?;
             if tab == "targets" {
                 target_bindings::load_facts(model, &mut data, &id).await?;
             }
@@ -655,6 +741,9 @@ async fn load(model: &Model) -> Result<(), String> {
                 None,
             )
             .await?;
+            if !drafts["drafts"].is_array() {
+                return Err("Draft inventory unavailable.".into());
+            }
             data["drafts"] = drafts["drafts"].clone();
             data["draftNext"] = drafts["nextCursor"].clone();
             draft_editor::start(&mut data);
@@ -692,10 +781,9 @@ async fn load(model: &Model) -> Result<(), String> {
             )
             .await?;
         }
-        workflow_location::apply(model, &mut data, &location, &id, &tab).await?;
+        workflow_location::apply(model, &mut data, location, &id, &tab).await?;
     }
     shell::inventory(model, &data).await?;
-    shell::selected(model, &data);
     model.borrow_mut().data = data;
     if matches!(model.borrow().route, Route::Instances)
         && let Some(project) = location["project"].as_str()
@@ -732,7 +820,21 @@ fn parse_action(model: &Model, name: &str) -> Option<Action> {
 }
 
 fn run_action(model: Model, action_name: Action, id: String, fields: Value) {
-    if model.borrow().busy {
+    let navigation = matches!(
+        action_name,
+        Action::SwitchProject
+            | Action::OpenLocation
+            | Action::Project
+            | Action::Tab
+            | Action::Projects
+            | Action::RefreshWorkspace
+            | Action::RefreshTargets
+    );
+    if model.borrow().busy
+        && !(navigation
+            && model.borrow().navigation
+            && model.borrow().project_load == ProjectLoad::Reading)
+    {
         return;
     }
     capture_hold_forms(&model);
@@ -744,6 +846,7 @@ fn run_action(model: Model, action_name: Action, id: String, fields: Value) {
     schema_baselines::capture(&model);
     if [
         Action::Projects,
+        Action::OpenLocation,
         Action::SwitchProject,
         Action::RefreshWorkspace,
         Action::Logout,
@@ -772,6 +875,11 @@ fn run_action(model: Model, action_name: Action, id: String, fields: Value) {
     {
         let mut state = model.borrow_mut();
         state.busy = true;
+        state.sequence += 1;
+        state.navigation = navigation;
+        if navigation && action_name != Action::RefreshWorkspace {
+            state.workflow_restore = Value::Null;
+        }
         state.error.clear();
         state.notice.clear();
         if [
@@ -804,13 +912,23 @@ fn run_action(model: Model, action_name: Action, id: String, fields: Value) {
             state.data["workflowPlan"] = id.clone().into();
         }
     }
-    // Capture form values before rerendering. Passwords/tokens never enter State.
-    render(&model);
+    // Navigation renders the destination shell as soon as its read starts.
+    let sequence = model.borrow().sequence;
+    if !navigation || matches!(action_name, Action::Projects | Action::RefreshWorkspace) {
+        render(&model);
+    }
     spawn_local(async move {
+        if model.borrow().sequence != sequence {
+            return;
+        }
         let result = actions::dispatch(&model, action_name, &id, fields).await;
         {
             let mut state = model.borrow_mut();
+            if state.sequence != sequence {
+                return;
+            }
             state.busy = false;
+            state.navigation = false;
             if let Err(error) = result {
                 if (matches!(&state.route,Route::Project(_,tab) if tab=="history" || tab=="targets" || tab=="connections")
                     || matches!(state.route, Route::Connections | Route::Instances))
@@ -854,6 +972,9 @@ pub fn start() -> Result<(), JsValue> {
         data: Value::Null,
         error: String::new(),
         busy: true,
+        project_load: ProjectLoad::Ready,
+        navigation: false,
+        sequence: 0,
         notice: String::new(),
         project_receipts: Vec::new(),
     }));
@@ -1232,7 +1353,7 @@ pub fn start() -> Result<(), JsValue> {
         {
             return;
         }
-        if !change_model.borrow().busy && shell::change(&change_model, &event) {
+        if shell::change(&change_model, &event) {
             return;
         }
         if !change_model.borrow().busy
@@ -1270,6 +1391,24 @@ pub fn start() -> Result<(), JsValue> {
     });
     root.add_event_listener_with_callback("change", change.as_ref().unchecked_ref())?;
     change.forget();
+    let link_model = model.clone();
+    let link = Closure::<dyn Fn(Event)>::new(move |_| {
+        if link_model.borrow().session.is_none() {
+            return;
+        }
+        if link_model.borrow().busy || draft_editor::dirty(&link_model.borrow().data) {
+            workflow_location::sync(&link_model);
+            return;
+        }
+        run_action(
+            link_model.clone(),
+            Action::OpenLocation,
+            String::new(),
+            Value::Null,
+        );
+    });
+    window().add_event_listener_with_callback("hashchange", link.as_ref().unchecked_ref())?;
+    link.forget();
     let unload_model = model.clone();
     let unload = Closure::<dyn FnMut(web_sys::BeforeUnloadEvent)>::new(
         move |event: web_sys::BeforeUnloadEvent| {
@@ -1290,6 +1429,38 @@ pub fn start() -> Result<(), JsValue> {
         });
     window().add_event_listener_with_callback("keydown", key.as_ref().unchecked_ref())?;
     key.forget();
+    let resize_model = model.clone();
+    let resize = Closure::<dyn Fn(Event)>::new(move |_| {
+        if resize_model.borrow().appearance.navigation_open()
+            && window()
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .is_some_and(|w| w > 768.)
+        {
+            shell::close(&resize_model, false);
+        }
+    });
+    window().add_event_listener_with_callback("resize", resize.as_ref().unchecked_ref())?;
+    resize.forget();
+    // A restored page can retain a signed-out account's DOM in the back/forward cache.
+    let hide = Closure::<dyn Fn(Event)>::new(move |_| {
+        if let Some(root) = document().get_element_by_id("root") {
+            let _ = root.set_attribute("hidden", "");
+        }
+    });
+    window().add_event_listener_with_callback("pagehide", hide.as_ref().unchecked_ref())?;
+    hide.forget();
+    let show = Closure::<dyn Fn(Event)>::new(move |_| {
+        if document()
+            .get_element_by_id("root")
+            .is_some_and(|root| root.has_attribute("hidden"))
+        {
+            let _ = window().location().reload();
+        }
+    });
+    window().add_event_listener_with_callback("pageshow", show.as_ref().unchecked_ref())?;
+    show.forget();
     render(&model);
     spawn_local(async move {
         if let Ok(session) = api(&model, "GET", "/api/session", None, None).await {
